@@ -1,3 +1,22 @@
+## Unreleased
+
+### Issues Resolved
+
+- MathML output (`convertLatexToMathMl()`, `math-ml` format) keeps the content
+  of the formula:
+  - A decimal comma (`3{,}14`) stays a comma.
+  - `\overline`, `\underline`, `\ce`, `\pu`, `\not`, `\iff`, `\bmod`, `\href`,
+    `\mathrel`, `\mathop`, `\fbox` and phantoms are no longer empty.
+  - Braces and arrows (`\overbrace`, `\overrightarrow`, `\xrightarrow`) have
+    their base, and their labels are over and under it.
+  - `\mathring`, `\dddot`, `\widehat` and similar have their accent.
+  - Binomials are a fraction without a line instead of an invalid table.
+  - `\textcolor` and `\color` are written as `mathcolor`.
+  - Function names are identifiers, the function application follows their
+    scripts, and a script without a base has an empty one.
+  - `\boldsymbol`, `\mathcal`, `\textbf`, `\textit` and spaces with a length are
+    kept.
+
 ## 0.111.2 _2026-10-31_
 
 ### Security

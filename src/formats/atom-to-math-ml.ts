@@ -9,7 +9,17 @@ import { BoxAtom } from 'atoms/box';
 import { OverunderAtom } from 'atoms/overunder';
 import { GenfracAtom } from 'atoms/genfrac';
 import { AccentAtom } from 'atoms/accent';
+import { PhantomAtom } from 'atoms/phantom';
+import { SpacingAtom } from 'atoms/spacing';
 import { LatexValue } from 'public/core-types';
+
+type MathMLOptions = {
+  generateID?: boolean;
+  /** Color of the enclosing `<mstyle>`: atoms of this color need no other. */
+  color?: string;
+  /** The atoms come from `\ce`, see `chemAtoms()`. */
+  chem?: boolean;
+};
 
 type MathMLStream = {
   atoms: Atom[];
@@ -21,6 +31,9 @@ type MathMLStream = {
 const APPLY_FUNCTION = '<mo>&#x2061;</mo>';
 
 const INVISIBLE_TIMES = '<mo>&#8290;</mo>';
+
+/** Stands for a missing base: `{}^{14}_6 C`. A script always needs one. */
+const EMPTY_BASE = '<mrow></mrow>';
 
 function xmlEscape(string: string): string {
   return (
@@ -49,10 +62,24 @@ function scanIdentifier(stream: MathMLStream, final: number, options) {
   let body = '';
   let atom: Atom = stream.atoms[stream.index];
 
-  const variant = atom.style?.variant;
-  const variantStyle = atom.style?.variantStyle;
+  // An atom with a body and no value of its own, e.g. `\iff`, `\bmod` or
+  // `\href`, is its content.
+  if (
+    (atom.type === 'mord' || atom.type === 'macro') &&
+    typeof atom.value !== 'string' &&
+    atom.body
+  )
+    return false;
+
+  const variant = atom.style?.variant ?? '';
+  const variantStyle = atom.style?.variantStyle ?? '';
+  // `\boldsymbol` keeps the shape of the letters: italic, except for digits and
+  // uppercase Greek, which are upright.
+  const isBoldSymbol = !variant && variantStyle === 'bold';
   let variantProp = '';
-  if (atom.value && (variant || variantStyle)) {
+  if (isBoldSymbol && atom.value)
+    variantProp = ` mathvariant="${/^[A-Za-zα-ωϑϕϖϱϵ∂]/.test(atom.value) ? 'bold-italic' : 'bold'}"`;
+  else if (atom.value && (variant || variantStyle)) {
     const unicodeVariant =
       mathVariantToUnicode(atom.value, variant, variantStyle) ?? atom.value;
     if (unicodeVariant !== atom.value) {
@@ -86,7 +113,7 @@ function scanIdentifier(stream: MathMLStream, final: number, options) {
         'italicsans-serif': 'sans-serif-italic',
         'bolditalicsans-serif': 'sans-serif-bold-italic',
         'monospace': 'monospace',
-      }[(variantStyle ?? '') + (variant ?? '')] ?? '';
+      }[variantStyle + variant] ?? '';
     if (variantProp) variantProp = ` mathvariant="${variantProp}"`;
   }
 
@@ -140,29 +167,27 @@ function scanIdentifier(stream: MathMLStream, final: number, options) {
     return true;
   }
 
-  if (atom.command === '\\operatorname') {
-    body = toString(atom.body);
+  if (isBoldSymbol && typeof atom.value === 'string') {
+    body = toString([atom]);
     stream.index += 1;
-  } else {
-    if (variant || variantStyle) {
-      while (
-        stream.index < final &&
-        (atom.type === 'mord' || atom.type === 'macro') &&
-        !atom.isDigit() &&
-        variant === (atom.style?.variant ?? '') &&
-        variantStyle === (atom.style?.variantStyle ?? '')
-      ) {
-        body += toString([atom]);
-        stream.index += 1;
-        atom = stream.atoms[stream.index];
-      }
-    } else if (
+  } else if (variant || variantStyle) {
+    while (
+      stream.index < final &&
       (atom.type === 'mord' || atom.type === 'macro') &&
-      !atom.isDigit()
+      !atom.isDigit() &&
+      variant === (atom.style?.variant ?? '') &&
+      variantStyle === (atom.style?.variantStyle ?? '')
     ) {
       body += toString([atom]);
       stream.index += 1;
+      atom = stream.atoms[stream.index];
     }
+  } else if (
+    (atom.type === 'mord' || atom.type === 'macro') &&
+    !atom.isDigit()
+  ) {
+    body += toString([atom]);
+    stream.index += 1;
   }
 
   if (body.length > 0) {
@@ -171,10 +196,8 @@ function scanIdentifier(stream: MathMLStream, final: number, options) {
 
     const lastType = stream.lastType;
 
-    if (mathML.endsWith('>f</mi>') || mathML.endsWith('>g</mi>')) {
-      mathML += APPLY_FUNCTION;
-      stream.lastType = 'applyfunction';
-    } else stream.lastType = /^<mo>(.*)<\/mo>$/.test(mathML) ? 'mo' : 'mi';
+    const isFunction = body === 'f' || body === 'g';
+    stream.lastType = 'mi';
 
     if (!parseSubsup(mathML, stream, options)) {
       if (
@@ -186,9 +209,30 @@ function scanIdentifier(stream: MathMLStream, final: number, options) {
         mathML = INVISIBLE_TIMES + mathML;
       stream.mathML += mathML;
     }
+    // `f(x)` applies a function, `f + g` does not.
+    if (isFunction && isOpenFence(stream.atoms[stream.index]))
+      applyFunction(stream);
   }
 
   return result;
+}
+
+function isOpenFence(atom: Atom | undefined): boolean {
+  return atom?.type === 'mopen' || atom?.type === 'leftright';
+}
+
+/** Mark the place between a function, with its scripts, and what it applies to. */
+function applyFunction(stream: MathMLStream): void {
+  stream.mathML += APPLY_FUNCTION;
+  stream.lastType = 'applyfunction';
+}
+
+/** True if a function's name is followed by its argument. */
+function hasArgument(atom: Atom | undefined): boolean {
+  return (
+    !!atom &&
+    !/^(mbin|mrel|mpunct|mclose|spacing|space|newline)$/.test(atom.type ?? '')
+  );
 }
 
 /**
@@ -223,7 +267,11 @@ function indexOfSuperscriptInNumber(stream: MathMLStream) {
   return result;
 }
 
-function parseSubsup(base: string, stream: MathMLStream, options): boolean {
+function parseSubsup(
+  base: string,
+  stream: MathMLStream,
+  options: MathMLOptions
+): boolean {
   let atom = stream.atoms[stream.index - 1];
 
   if (!atom) return false;
@@ -235,27 +283,55 @@ function parseSubsup(base: string, stream: MathMLStream, options): boolean {
     } else return false;
   }
 
-  const lastType = stream.lastType;
-  stream.lastType = '';
-  const superscript = toMathML(atom.superscript, options);
-  stream.lastType = '';
-  const subscript = toMathML(atom.subscript, options);
+  let { superscript: sup, subscript: sub } = atom;
+  // `\ce` sets a charge after the count: `SO4^2-`. Both belong to one base.
+  const next = stream.atoms[stream.index];
+  if (options.chem && next?.type === 'subsup') {
+    if (!sup && !next.subscript) sup = next.superscript;
+    else if (!sub && !next.superscript) sub = next.subscript;
+    if (sup !== atom.superscript || sub !== atom.subscript) stream.index += 1;
+  }
 
-  stream.lastType = lastType;
+  const superscript = toMathML(sup, options);
+  const subscript = toMathML(sub, options);
 
   if (!superscript && !subscript) return false;
 
-  let mathML = '';
-
-  if (superscript && subscript)
-    mathML = `<msubsup>${base}${subscript}${superscript}</msubsup>`;
-  else if (superscript) mathML = `<msup>${base}${superscript}</msup>`;
-  else if (subscript) mathML = `<msub>${base}${subscript}</msub>`;
+  // Labels of braces and arrows, and limits, are over and under their base.
+  const mathML = makeScripts(
+    base,
+    subscript,
+    superscript,
+    atom.type !== 'subsup' && atom.subsupPlacement === 'over-under'
+  );
 
   stream.mathML += mathML;
   stream.lastType = '';
 
   return true;
+}
+
+function makeScripts(
+  base: string,
+  below: string,
+  above: string,
+  isOverUnder: boolean,
+  attributes = ''
+): string {
+  let tag: string;
+  if (below && above) tag = isOverUnder ? 'munderover' : 'msubsup';
+  else if (above) tag = isOverUnder ? 'mover' : 'msup';
+  else if (below) tag = isOverUnder ? 'munder' : 'msub';
+  else return base;
+  return `<${tag}${attributes}>${base || EMPTY_BASE}${below}${above}</${tag}>`;
+}
+
+/** `mathvariant` of a text atom. */
+function textVariant(atom: Atom): string {
+  const isBold = atom.style?.fontSeries === 'b';
+  const isItalic = atom.style?.fontShape === 'it';
+  if (!isBold && !isItalic) return '';
+  return ` mathvariant="${isBold ? 'bold' : ''}${isBold && isItalic ? '-' : ''}${isItalic ? 'italic' : ''}"`;
 }
 
 function scanText(stream: MathMLStream, final: number, options) {
@@ -266,7 +342,12 @@ function scanText(stream: MathMLStream, final: number, options) {
   let superscript = indexOfSuperscriptInNumber(stream);
   if (superscript >= 0 && superscript < final) final = superscript;
 
-  while (stream.index < final && stream.atoms[stream.index].mode === 'text') {
+  const variant = textVariant(stream.atoms[initial]);
+  while (
+    stream.index < final &&
+    stream.atoms[stream.index].mode === 'text' &&
+    textVariant(stream.atoms[stream.index]) === variant
+  ) {
     mathML += stream.atoms[stream.index].value
       ? stream.atoms[stream.index].value
       : ' ';
@@ -274,10 +355,10 @@ function scanText(stream: MathMLStream, final: number, options) {
   }
 
   if (mathML.length > 0) {
-    mathML = `<mtext ${makeID(
+    mathML = `<mtext${makeID(
       stream.atoms[initial].id,
       options
-    )}>${xmlEscape(mathML)}</mtext>`;
+    )}${variant}>${xmlEscape(mathML)}</mtext>`;
 
     if (superscript < 0 && isSuperscriptAtom(stream)) {
       superscript = stream.index;
@@ -303,15 +384,19 @@ function scanNumber(stream: MathMLStream, final, options) {
   let superscript = indexOfSuperscriptInNumber(stream);
   if (superscript >= 0 && superscript < final) final = superscript;
 
+  const isBold = (atom: Atom) => atom.style?.variantStyle === 'bold';
+  const variant = isBold(stream.atoms[initial]) ? ' mathvariant="bold"' : '';
   while (stream.index < final && stream.atoms[stream.index].isDigit()) {
-    mathML += stream.atoms[stream.index].asDigit();
+    const atom = stream.atoms[stream.index];
+    if (atom.type !== 'group' && isBold(atom) !== !!variant) break;
+    // `{,}` is a decimal comma. `asDigit()` reads it as a decimal point.
+    mathML += atom.type === 'group' ? ',' : atom.asDigit();
     stream.index += 1;
   }
 
   if (mathML.length <= 0) return false;
 
-  mathML =
-    '<mn' + makeID(stream.atoms[initial].id, options) + '>' + mathML + '</mn>';
+  mathML = `<mn${makeID(stream.atoms[initial].id, options)}${variant}>${mathML}</mn>`;
 
   if (superscript < 0 && isSuperscriptAtom(stream)) {
     superscript = stream.index;
@@ -397,8 +482,8 @@ function scanOperator(stream: MathMLStream, final: number, options) {
   if (!atom) return false;
 
   const SPECIAL_OPERATORS = {
-    '\\ne': '&ne;',
-    '\\neq': '&ne;',
+    '\\ne': '\u2260',
+    '\\neq': '\u2260',
     '\\pm': '&#177;',
     '\\times': '&#215;',
     '\\colon': ':',
@@ -442,14 +527,13 @@ function scanOperator(stream: MathMLStream, final: number, options) {
       atom.type === 'operator' ||
       atom.type === 'extensible-symbol')
   ) {
-    // MathML += '<mrow>';
+    const { mathML: op, isName } = operatorName(atom, options);
 
     if (
       atom.subsupPlacement === 'over-under' &&
       (atom.superscript || atom.subscript)
     ) {
       // Operator with limits, e.g. \sum
-      const op = toMo(atom, options);
       if (atom.superscript && atom.subscript) {
         // Both superscript and subscript
         mathML += '<munderover>' + op;
@@ -472,33 +556,23 @@ function scanOperator(stream: MathMLStream, final: number, options) {
       stream.mathML += mathML;
       stream.lastType = 'mo';
       stream.index += 1;
+      if (isName && hasArgument(stream.atoms[stream.index]))
+        applyFunction(stream);
       return true;
     }
-    {
-      const atom = stream.atoms[stream.index];
-      const isUnit = atom.value === '\\operatorname';
-      const op = isUnit
-        ? '<mi class="MathML-Unit"' +
-          makeID(atom.id, options) +
-          '>' +
-          toString(atom.value) +
-          '</mi>'
-        : toMo(atom, options);
-      mathML += op;
-      if (!isUnit && !/^<mo>(.*)<\/mo>$/.test(op)) {
-        mathML += APPLY_FUNCTION;
-        // mathML += scanArgument(stream);
-        lastType = 'applyfunction';
-      } else lastType = isUnit ? 'mi' : 'mo';
-    }
-
-    if (
-      (stream.lastType === 'mi' || stream.lastType === 'mn') &&
-      !/^<mo>(.*)<\/mo>$/.test(mathML)
-    )
-      mathML = INVISIBLE_TIMES + mathML;
-
+    mathML += op;
+    lastType = isName ? 'mi' : 'mo';
     stream.index += 1;
+    if (isName) {
+      if (stream.lastType === 'mi' || stream.lastType === 'mn')
+        stream.mathML += INVISIBLE_TIMES;
+      if (!parseSubsup(mathML, stream, options)) {
+        stream.mathML += mathML;
+        stream.lastType = lastType;
+      }
+      if (hasArgument(stream.atoms[stream.index])) applyFunction(stream);
+      return true;
+    }
   }
   if (mathML.length > 0) {
     result = true;
@@ -511,6 +585,79 @@ function scanOperator(stream: MathMLStream, final: number, options) {
   return result;
 }
 
+/** An operator: the sign, or the name of a function as an identifier. */
+function operatorName(
+  atom: Atom,
+  options: MathMLOptions
+): { mathML: string; isName: boolean } {
+  const id = makeID(atom.id, options);
+  if (typeof atom.value === 'string') {
+    // The names of functions have letters, the signs (`∑`, `∫`) do not.
+    if (/^[\p{L}\s\u2009]{2,}$/u.test(atom.value))
+      return { mathML: `<mi${id}>${xmlEscape(atom.value)}</mi>`, isName: true };
+    return { mathML: toMo(atom, options), isName: false };
+  }
+  // `\operatorname{tg}`: a name, unless its content is more than letters.
+  const body = (atom.body ?? []).filter((x) => x.type !== 'first');
+  if (
+    /^\\operatorname/.test(atom.command) &&
+    body.every(
+      (x) => typeof x.value === 'string' && !x.superscript && !x.subscript
+    )
+  )
+    return { mathML: `<mi${id}>${toString(body)}</mi>`, isName: true };
+  return { mathML: toMathML(atom.body, options), isName: false };
+}
+
+/** The end of the run of atoms that have the same color of their own. */
+function endOfColor(atoms: readonly Atom[], index: number, final: number) {
+  const color = atoms[index].style?.color;
+  while (index < final && atoms[index].style?.color === color) index += 1;
+  return index;
+}
+
+/**
+ * `\ce` positions its scripts with invisible struts: `H{\vphantom{X}}_{2}`.
+ * They only serve the layout. In MathML the script belongs to what is before it,
+ * and the scripts before a symbol (`^{14}_{6}C`) to an empty base.
+ */
+function chemAtoms(atoms: readonly Atom[]): Atom[] {
+  const content = (x: Atom) => (x.body ?? []).filter((y) => y.type !== 'first');
+  const isStrut = (x: Atom) =>
+    x.type === 'group' &&
+    content(x).length === 1 &&
+    content(x)[0].command === '\\vphantom';
+  const scripts = (x: Atom) =>
+    [...(x.superscript ?? []), ...(x.subscript ?? [])].filter(
+      (y) => y.type !== 'first'
+    );
+
+  const result: Atom[] = [];
+  for (let i = 0; i < atoms.length; i++) {
+    const atom = atoms[i];
+    if (!isStrut(atom)) {
+      result.push(atom);
+      continue;
+    }
+    const next = atoms[i + 1];
+    if (next?.type !== 'subsup') continue;
+    // The width that the scripts before a symbol take: they follow, moved over it
+    if (scripts(next).every((x) => x.command === '\\hphantom')) {
+      i += 1;
+      continue;
+    }
+    const isBefore = scripts(next).some((x) => x.type === 'overlap');
+    const last = result[result.length - 1];
+    if (
+      isBefore ||
+      !last ||
+      !/^(mord|group|mclose|subsup)$/.test(last.type ?? '')
+    )
+      result.push(atom);
+  }
+  return result;
+}
+
 /**
  * Given an atom or an array of atoms, return their MathML representation as
  * a string.
@@ -520,7 +667,7 @@ function scanOperator(stream: MathMLStream, final: number, options) {
  */
 export function toMathML(
   input: number | boolean | string | Atom | readonly Atom[] | undefined,
-  options?: { generateID?: boolean },
+  options?: MathMLOptions,
   initial?: number,
   final?: number
 ): string {
@@ -537,15 +684,38 @@ export function toMathML(
   else if (typeof input === 'string') result.mathML = input;
   else if (input instanceof Atom) result.mathML = atomToMathML(input, options);
   else if (Array.isArray(input)) {
-    result.atoms = input;
+    // The atoms of a fence are part of a list that is already clean
+    result.atoms =
+      options.chem && initial === undefined ? chemAtoms(input) : input;
     let count = 0;
-    final = final ? final : input ? input.length : 0;
+    final = final ?? result.atoms.length;
 
     while (result.index < final) {
+      const color = result.atoms[result.index].style?.color;
+      const end = endOfColor(result.atoms, result.index, final);
+      if (color && color !== options.color) {
+        const mathML = toMathML(result.atoms.slice(result.index, end), {
+          ...options,
+          color,
+        });
+        result.index = end;
+        result.lastType = '';
+        if (mathML) {
+          count += 1;
+          const colored = `<mstyle mathcolor="${xmlEscape(color)}">${mathML}</mstyle>`;
+          // Scripts of another color follow as an atom of their own
+          const hasScripts = result.atoms[end]?.type === 'subsup';
+          if (hasScripts) result.index += 1;
+          if (!hasScripts || !parseSubsup(colored, result, options))
+            result.mathML += colored;
+        }
+        continue;
+      }
+      // Text, a number or an identifier ends where the color changes
       if (
-        scanText(result, final, options) ||
-        scanNumber(result, final, options) ||
-        scanIdentifier(result, final, options) ||
+        scanText(result, end, options) ||
+        scanNumber(result, end, options) ||
+        scanIdentifier(result, end, options) ||
         scanOperator(result, final, options) ||
         scanFence(result, final, options)
       )
@@ -585,6 +755,15 @@ export function toMathML(
   return result.mathML;
 }
 
+/** A length as MathML writes it. It has no `mu`, an 18th of an `em`. */
+function mathMLLength(value: LatexValue | undefined): string | undefined {
+  if (!value || !('dimension' in value)) return undefined;
+  const { dimension, unit } = value;
+  if (unit === 'mu') return `${dimension / 18}em`;
+  if (!unit || !/^(em|ex|px|pt|pc|cm|mm|in)$/.test(unit)) return undefined;
+  return `${dimension}${unit}`;
+}
+
 function toMo(atom, options) {
   let result = '';
   const body = toString(atom.value);
@@ -610,7 +789,7 @@ function toString(atoms) {
  * Return a MathML fragment representation of a single atom
  *
  */
-function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
+function atomToMathML(atom: Atom, options: MathMLOptions): string {
   if (atom.mode === 'text')
     return `<mi${makeID(atom.id, options)}>${xmlEscape(atom.value)}</mi>`;
 
@@ -635,6 +814,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
     overleftrightarrow: '\u2194',
     underleftrightarrow: '\u2194',
     xleftrightarrow: '\u2194',
+    longleftrightarrow: '\u2194',
     Overrightarrow: '\u21D2',
     xRightarrow: '\u21D2',
     overleftharpoon: '\u21BC',
@@ -656,10 +836,21 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
     xlongequal: '=',
     xtofrom: '\u21C4',
     xleftrightarrows: '\u21C4',
+    longleftrightarrows: '\u21C4',
     xRightleftharpoons: '\u21CC', // Not a perfect match.
     longRightleftharpoons: '\u21CC', // Not a perfect match.
     xLeftrightharpoons: '\u21CB', // None better available.
     longLeftrightharpoons: '\u21CB', // None better available.
+    overarc: '\u23DC',
+    underarc: '\u23DD',
+    overlinesegment: '\u203E', // The ends of the segment have no character.
+    underlinesegment: '\u203E',
+  };
+  // A sign that is as wide as what is under, over or beside it. The accents come
+  // in several widths: `widehat1`...`widehat4`.
+  const stretchy = (name: string | undefined) => {
+    const sign = name && SVG_CODE_POINTS[name.replace(/\d$/, '')];
+    return sign ? `<mo stretchy="true">${sign}</mo>` : '';
   };
 
   const SPACING = {
@@ -673,6 +864,12 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
     '\\quad': 1,
     '\\qquad': 2,
     '\\enskip': 0.5,
+    '\\thinspace': 3 / 18,
+    '\\medspace': 4 / 18,
+    '\\thickspace': 5 / 18,
+    '\\negthinspace': -3 / 18,
+    '\\negmedspace': -4 / 18,
+    '\\negthickspace': -5 / 18,
   };
 
   let result = '';
@@ -680,9 +877,6 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
   let col;
   let row;
   let i;
-  let underscript;
-  let overscript;
-  let body;
 
   const { command } = atom;
 
@@ -696,6 +890,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
   const SPECIAL_DELIMS = {
     '\\vert': '|',
     '\\Vert': '\u2225',
+    '\\|': '\u2225',
     '\\mid': '\u2223',
     '\\lbrack': '[',
     '\\rbrack': ']',
@@ -720,11 +915,32 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
     '\\dot': '&#x02d9;',
     '\\ddot': '&#x00a8;',
     '\\tilde': '&#x007e;',
-    '\\bar': '&#x00af;',
+    '\\bar': '&#x02c9;',
     '\\breve': '&#x02d8;',
     '\\check': '&#x02c7;',
     '\\hat': '&#x005e;',
   };
+
+  if (command === '\\overline' || command === '\\underline') {
+    const [tag, attribute] =
+      command === '\\overline'
+        ? ['mover', 'accent']
+        : ['munder', 'accentunder'];
+    return (
+      `<${tag} ${attribute}="true"${makeID(atom.id, options)}>` +
+      (toMathML(atom.body, options) || EMPTY_BASE) +
+      `<mo stretchy="true">\u203E</mo></${tag}>`
+    );
+  }
+
+  if (command === '\\not') {
+    // The slash is drawn over the sign that follows it
+    const sign = atom.body?.[atom.body.length - 1];
+    if (typeof sign?.value === 'string' && sign.value)
+      return `<mo${makeID(atom.id, options)}>${xmlEscape((sign.value + '\u0338').normalize('NFC'))}</mo>`;
+    return toMathML(atom.body, options);
+  }
+
   switch (atom.type) {
     case 'first':
       break; // Nothing to do
@@ -751,7 +967,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
       ) {
         result += '<mrow>';
         if (arrayAtom.leftDelim && arrayAtom.leftDelim !== '.')
-          result += `<mo>${xmlEscape(SPECIAL_DELIMS[arrayAtom.leftDelim] || arrayAtom.leftDelim)}</mo>`;
+          result += `<mo fence="true">${xmlEscape(SPECIAL_DELIMS[arrayAtom.leftDelim] || arrayAtom.leftDelim)}</mo>`;
       }
 
       result += '<mtable';
@@ -800,7 +1016,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
         (arrayAtom.rightDelim && arrayAtom.rightDelim !== '.')
       ) {
         if (arrayAtom.rightDelim && arrayAtom.rightDelim !== '.')
-          result += `<mo>${xmlEscape(SPECIAL_DELIMS[arrayAtom.rightDelim!] || arrayAtom.rightDelim)}</mo>`;
+          result += `<mo fence="true">${xmlEscape(SPECIAL_DELIMS[arrayAtom.rightDelim!] || arrayAtom.rightDelim)}</mo>`;
 
         result += '</mrow>';
       }
@@ -813,7 +1029,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
 
       if (genfracAtom.leftDelim && genfracAtom.leftDelim !== '.') {
         result +=
-          '<mo' +
+          '<mo fence="true"' +
           makeID(atom.id, options) +
           '>' +
           xmlEscape(
@@ -827,20 +1043,20 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
         if (thickness && 'dimension' in thickness)
           result += `<mfrac linethickness="${serializeLatexValue(thickness)}">`;
         else result += '<mfrac>';
-        result += toMathML(atom.above, options) || '<mi>&nbsp;</mi>';
-        result += toMathML(atom.below, options) || '<mi>&nbsp;</mi>';
+        result += toMathML(atom.above, options) || '<mi>\u00a0</mi>';
+        result += toMathML(atom.below, options) || '<mi>\u00a0</mi>';
         result += '</mfrac>';
       } else {
         // No bar line, i.e. \choose, etc...
-        result += '<mtable' + makeID(atom.id, options) + '>';
-        result += '<mtr>' + toMathML(atom.above, options) + '</mtr>';
-        result += '<mtr>' + toMathML(atom.below, options) + '</mtr>';
-        result += '</mtable>';
+        result += '<mfrac linethickness="0"' + makeID(atom.id, options) + '>';
+        result += toMathML(atom.above, options) || '<mi>\u00a0</mi>';
+        result += toMathML(atom.below, options) || '<mi>\u00a0</mi>';
+        result += '</mfrac>';
       }
 
       if (genfracAtom.rightDelim && genfracAtom.rightDelim !== '.') {
         result +=
-          '<mo' +
+          '<mo fence="true"' +
           makeID(atom.id, options) +
           '>' +
           xmlEscape(
@@ -872,7 +1088,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
       const lDelim = leftrightAtom.leftDelim;
       result = '<mrow>';
       if (lDelim && lDelim !== '.') {
-        result += `<mo${makeID(atom.id, options)}>${xmlEscape(
+        result += `<mo fence="true"${makeID(atom.id, options)}>${xmlEscape(
           SPECIAL_DELIMS[lDelim] ?? lDelim
         )}</mo>`;
       }
@@ -881,7 +1097,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
 
       const rDelim = leftrightAtom.matchingRightDelim();
       if (rDelim && rDelim !== '.') {
-        result += `<mo${makeID(atom.id, options)}>${xmlEscape(
+        result += `<mo fence="true"${makeID(atom.id, options)}>${xmlEscape(
           SPECIAL_DELIMS[rDelim] ?? rDelim
         )}</mo>`;
       }
@@ -899,82 +1115,67 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
     case 'accent':
       const accentAtom = atom as AccentAtom;
       result += '<mover accent="true"' + makeID(atom.id, options) + '>';
-      result += toMathML(atom.body, options);
-      result +=
-        '<mo>' + (SPECIAL_ACCENTS[command] || accentAtom.accent) + '</mo>';
+      result += toMathML(atom.body, options) || EMPTY_BASE;
+      if (accentAtom.svgAccent) result += stretchy(accentAtom.svgAccent);
+      else if (SPECIAL_ACCENTS[command])
+        result += `<mo>${SPECIAL_ACCENTS[command]}</mo>`;
+      else result += `<mo>${String.fromCodePoint(accentAtom.accent!)}</mo>`;
       result += '</mover>';
       break;
 
     case 'line':
+      break;
+
     case 'overlap':
+      result += toMathML(atom.body, options);
       break;
 
     case 'newline':
       result += '<mspace linebreak="newline"></mspace>';
       break;
 
-    case 'overunder':
-      const overunderAtom = atom as OverunderAtom;
-      overscript = atom.above;
-      underscript = atom.below;
-      if (
-        (overunderAtom.svgAbove || overscript) &&
-        (overunderAtom.svgBelow || underscript)
-      )
-        body = atom.body;
-      else if (overscript && overscript.length > 0) {
-        body = atom.body;
-        if (atom.body?.[0]?.below) {
-          underscript = atom.body[0].below;
-          body = atom.body[0].body;
-        } else if (atom.body?.[0]?.type === 'first' && atom.body?.[1]?.below) {
-          underscript = atom.body[1].below;
-          body = atom.body[1].body;
-        }
-      } else if (underscript && underscript.length > 0) {
-        body = atom.body;
-        if (atom.body?.[0]?.above) {
-          overscript = atom.body[0].above;
-          body = atom.body[0].body;
-        } else if (atom.body?.[0]?.type === 'first' && atom.body?.[1]?.above) {
-          overscript = atom.body[1].above;
-          body = atom.body[1].body;
-        }
-      }
+    case 'overunder': {
+      const { svgAbove, svgBelow, svgBody } = atom as OverunderAtom;
+      const isFilled = (atoms: readonly Atom[] | undefined | null) =>
+        !!atoms?.some((x) => x.type !== 'first');
+      let { above, below, body } = atom;
 
+      // `\overset{a}{\underset{b}{x}}` is one base with two labels
+      const inner = body?.filter((x) => x.type !== 'first') ?? [];
       if (
-        (overunderAtom.svgAbove || overscript) &&
-        (overunderAtom.svgBelow || underscript)
+        !svgAbove &&
+        !svgBelow &&
+        !svgBody &&
+        inner.length === 1 &&
+        inner[0].type === 'overunder' &&
+        !(inner[0] as OverunderAtom).svgAbove &&
+        !(inner[0] as OverunderAtom).svgBelow &&
+        !(inner[0] as OverunderAtom).svgBody &&
+        isFilled(above) !== isFilled(below) &&
+        isFilled(inner[0].above) === isFilled(below) &&
+        isFilled(inner[0].below) === isFilled(above)
       ) {
-        result += `<munderover ${makeID(atom.id, options)}>`;
-        result +=
-          SVG_CODE_POINTS[overunderAtom.svgBody!] ?? toMathML(body, options);
-        result +=
-          SVG_CODE_POINTS[overunderAtom.svgBelow!] ??
-          toMathML(underscript, options);
-        result +=
-          SVG_CODE_POINTS[overunderAtom.svgAbove!] ??
-          toMathML(overscript, options);
-        result += '</munderover>';
-      } else if (overunderAtom.svgAbove || overscript) {
-        result +=
-          `<mover ${makeID(atom.id, options)}>` +
-          (SVG_CODE_POINTS[overunderAtom.svgBody!] ?? toMathML(body, options));
-        result +=
-          SVG_CODE_POINTS[overunderAtom.svgAbove!] ??
-          toMathML(overscript, options);
-        result += '</mover>';
-      } else if (overunderAtom.svgBelow || underscript) {
-        result +=
-          `<munder ${makeID(atom.id, options)}>` +
-          (SVG_CODE_POINTS[overunderAtom.svgBody!] ?? toMathML(body, options));
-        result +=
-          SVG_CODE_POINTS[overunderAtom.svgBelow!] ??
-          toMathML(underscript, options);
-        result += '</munder>';
+        above = isFilled(above) ? above : inner[0].above;
+        below = isFilled(below) ? below : inner[0].below;
+        body = inner[0].body;
       }
 
+      // An arrow over the letters is an accent, a label is not
+      const isAccent =
+        /^over|^Over/.test(svgAbove ?? '') && svgAbove !== 'overbrace';
+      const isAccentUnder =
+        /^under|^wide/.test(svgBelow ?? '') && svgBelow !== 'underbrace';
+      result = makeScripts(
+        stretchy(svgBody) || toMathML(body, options),
+        svgBelow ? stretchy(svgBelow) : toMathML(below, options),
+        svgAbove ? stretchy(svgAbove) : toMathML(above, options),
+        true,
+        (isAccent ? ' accent="true"' : '') +
+          (isAccentUnder ? ' accentunder="true"' : '') +
+          makeID(atom.id, options)
+      );
       break;
+    }
 
     case 'placeholder':
       // No real equivalent in MathML -- will generate a '?'
@@ -982,6 +1183,10 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
       break;
 
     case 'mord': {
+      if (typeof atom.value !== 'string' && atom.body) {
+        result = toMathML(atom.body, options);
+        break;
+      }
       result = typeof atom.value === 'string' ? atom.value : command;
       if (result.length > 0 && result.startsWith('\\')) {
         // This is an identifier with no special handling. Use the
@@ -1020,7 +1225,8 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
     case 'mbin':
     case 'mrel':
     case 'minner':
-      result = toMo(atom, options);
+      // `\mathrel{…}` has a body instead of a sign
+      result = toMo(atom, options) || toMathML(atom.body, options);
 
       break;
 
@@ -1073,7 +1279,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
       break;
 
     case 'spacing':
-      result += '<mspace width="' + (SPACING[command] ?? 0) + 'em"/>';
+      result += `<mspace width="${mathMLLength((atom as SpacingAtom).width) ?? `${SPACING[command] ?? 0}em`}"/>`;
       break;
 
     case 'enclose':
@@ -1110,7 +1316,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
       break;
 
     case 'space':
-      result += '&nbsp;';
+      result += '<mspace width="0.333em"/>';
       break;
 
     case 'subsup':
@@ -1130,14 +1336,29 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
       // }
       break;
 
-    case 'phantom':
+    case 'phantom': {
+      const phantom = atom as PhantomAtom;
+      result = toMathML(atom.body, options);
+      if (options.chem) {
+        // These only position the scripts, see `chemAtoms()`
+        if (phantom.isInvisible) result = '';
+        break;
+      }
+      if (phantom.isInvisible) result = `<mphantom>${result}</mphantom>`;
+      const size =
+        (phantom.smashWidth ? ' width="0px"' : '') +
+        (phantom.smashHeight ? ' height="0px"' : '') +
+        (phantom.smashDepth ? ' depth="0px"' : '');
+      if (size) result = `<mpadded${size}>${result}</mpadded>`;
       break;
+    }
     case 'composition':
       break;
     case 'rule':
       // @todo
       break;
     case 'chem':
+      result = toMathML(atom.body, { ...options, chem: true });
       break;
     case 'mopen':
       result += toMo(atom, options);
@@ -1147,6 +1368,10 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
       break;
     case 'macro':
       {
+        if (atom.body) {
+          result = toMathML(atom.body, options);
+          break;
+        }
         const body = atom.command + toString((atom as MacroAtom).macroArgs);
         if (body) result += `<mo ${makeID(atom.id, options)}>${body}</mo>`;
       }
@@ -1183,6 +1408,7 @@ function atomToMathML(atom: Atom, options: { generateID?: boolean }): string {
           options
         )} displaystyle="false">${toMathML(atom.body, options)}</mrow>`;
       }
+      if (atom.body) return toMathML(atom.body, options);
       console.info('Unexpected element in conversion to MathML:', atom);
   }
 

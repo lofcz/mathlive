@@ -5,10 +5,10 @@ import { Context } from '../core/context';
 import type { CreateAtomOptions, AtomJson } from 'core/types';
 
 export class PhantomAtom extends Atom {
-  private readonly isInvisible: boolean;
-  private readonly smashHeight: boolean;
-  private readonly smashDepth: boolean;
-  private readonly smashWidth: boolean;
+  readonly isInvisible: boolean;
+  readonly smashHeight: boolean;
+  readonly smashDepth: boolean;
+  readonly smashWidth: boolean;
   constructor(
     options: CreateAtomOptions & {
       body: readonly Atom[];

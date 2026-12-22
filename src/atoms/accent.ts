@@ -7,7 +7,7 @@ import { VBox } from '../core/v-box';
 
 export class AccentAtom extends Atom {
   readonly accent?: number;
-  private readonly svgAccent?: string;
+  readonly svgAccent?: string;
   constructor(
     options: CreateAtomOptions & {
       accentChar?: number;

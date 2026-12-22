@@ -8,7 +8,7 @@ import { getDefinition } from '../latex-commands/definitions-utils';
 import type { CreateAtomOptions, AtomJson, ToLatexOptions } from 'core/types';
 
 export class SpacingAtom extends Atom {
-  private readonly width: LatexValue | undefined;
+  readonly width: LatexValue | undefined;
   private _braced: boolean;
   constructor(
     options: CreateAtomOptions & {
