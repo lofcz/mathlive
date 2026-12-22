@@ -1,5 +1,4 @@
-## Unreleased
-
+## 0.111.6 _2026-12-22_
 ### Issues Resolved
 
 - MathML output (`convertLatexToMathMl()`, `math-ml` format) keeps the content
